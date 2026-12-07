@@ -1,6 +1,6 @@
 {
   "name": "lec-global",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "private": true,
   "description": "LEC Global - technical intelligence for phone, email and IP indicators",
   "main": "server.js",
@@ -13,6 +13,7 @@
   },
   "dependencies": {
     "express": "^4.21.2",
-    "libphonenumber-js": "^1.12.30"
+    "libphonenumber-js": "^1.12.30",
+    "ipaddr.js": "^2.2.0"
   }
 }
