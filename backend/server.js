@@ -1,385 +1,734 @@
 const express = require("express");
 const dns = require("node:dns").promises;
 const net = require("node:net");
+const crypto = require("node:crypto");
 const { parsePhoneNumberFromString } = require("libphonenumber-js/max");
 const ipaddr = require("ipaddr.js");
 
 const app = express();
 const PORT = Number(process.env.PORT || 3000);
-const TIMEOUT_MS = Math.min(Math.max(Number(process.env.PROVIDER_TIMEOUT_MS || 9000), 2000), 20000);
-const MAX_REQUESTS = Number(process.env.RATE_LIMIT_MAX || 30);
-const WINDOW_MS = Number(process.env.RATE_LIMIT_WINDOW_MS || 60000);
+const TIMEOUT = Number(process.env.PROVIDER_TIMEOUT_MS || 9000);
+const RATE_LIMIT = Number(process.env.RATE_LIMIT_PER_MINUTE || 30);
+const CACHE_TTL = Number(process.env.CACHE_TTL_SECONDS || 300) * 1000;
 
-app.disable("x-powered-by");
+app.set("trust proxy", 1);
 app.use(express.json({ limit: "20kb" }));
 
-const allowedOrigins = new Set([
-  "http://localhost:8080",
-  "http://127.0.0.1:8080",
-  "https://lec-global.onrender.com",
-  "null",
-  ...(process.env.FRONTEND_ORIGINS || "").split(",").map(x => x.trim()).filter(Boolean)
-]);
+const allowedOrigins = new Set(
+  (process.env.FRONTEND_ORIGINS || "https://lec-global.onrender.com,http://localhost:8080")
+    .split(",")
+    .map(value => value.trim())
+    .filter(Boolean)
+);
+
+const requests = new Map();
+const cache = new Map();
 
 app.use((req, res, next) => {
   const origin = req.headers.origin;
-  if (origin && allowedOrigins.has(origin)) res.setHeader("Access-Control-Allow-Origin", origin);
-  res.setHeader("Vary", "Origin");
+
+  if (origin && allowedOrigins.has(origin)) {
+    res.setHeader("Access-Control-Allow-Origin", origin);
+    res.setHeader("Vary", "Origin");
+  }
+
   res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
   res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization");
-  res.setHeader("X-Content-Type-Options", "nosniff");
-  res.setHeader("Referrer-Policy", "no-referrer");
-  if (req.method === "OPTIONS") return res.sendStatus(204);
-  next();
-});
 
-const buckets = new Map();
-app.use((req, res, next) => {
-  if (!req.path.startsWith("/api/")) return next();
+  if (req.method === "OPTIONS") return res.sendStatus(204);
+
   const now = Date.now();
   const key = req.ip || req.socket.remoteAddress || "unknown";
-  let item = buckets.get(key);
-  if (!item || now - item.start >= WINDOW_MS) item = { start: now, count: 0 };
-  item.count++;
-  buckets.set(key, item);
-  if (buckets.size > 5000) {
-    for (const [k, v] of buckets) if (now - v.start >= WINDOW_MS) buckets.delete(k);
+  const entry = requests.get(key) || { count: 0, reset: now + 60000 };
+
+  if (now > entry.reset) {
+    entry.count = 0;
+    entry.reset = now + 60000;
   }
-  if (item.count > MAX_REQUESTS) {
-    res.setHeader("Retry-After", String(Math.ceil((WINDOW_MS - (now - item.start)) / 1000)));
-    return res.status(429).json({ ok: false, error: "Demasiadas consultas. Esperá un minuto e intentá nuevamente." });
+
+  entry.count++;
+  requests.set(key, entry);
+
+  if (entry.count > RATE_LIMIT) {
+    return res.status(429).json({
+      error: "rate_limit",
+      message: "Demasiadas consultas. Esperá un minuto."
+    });
   }
+
   next();
 });
 
-function getValue(req) {
-  return String(req.body?.valor ?? req.body?.value ?? req.query?.valor ?? "").trim();
+function getValue(req, ...names) {
+  for (const name of names) {
+    const value = req.body?.[name] ?? req.query?.[name];
+    if (typeof value === "string" && value.trim()) return value.trim();
+  }
+  return "";
 }
 
-function httpError(message, status = 400) {
-  const error = new Error(message);
-  error.status = status;
-  return error;
+function cacheGet(key) {
+  const item = cache.get(key);
+  if (!item) return null;
+  if (Date.now() > item.expires) {
+    cache.delete(key);
+    return null;
+  }
+  return item.value;
+}
+
+function cacheSet(key, value) {
+  cache.set(key, { value, expires: Date.now() + CACHE_TTL });
+  if (cache.size > 1000) {
+    const first = cache.keys().next().value;
+    if (first) cache.delete(first);
+  }
 }
 
 async function fetchJson(url, options = {}) {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
+  const timer = setTimeout(() => controller.abort(), TIMEOUT);
+
   try {
     const response = await fetch(url, {
       ...options,
       signal: controller.signal,
-      headers: { Accept: "application/json", ...(options.headers || {}) }
+      headers: {
+        Accept: "application/json",
+        "User-Agent": "LEC-Global/2.0",
+        ...(options.headers || {})
+      }
     });
-    const body = await response.text();
-    let data;
+
+    const text = await response.text();
+    let data = {};
+
     try {
-      data = body ? JSON.parse(body) : null;
+      data = text ? JSON.parse(text) : {};
     } catch {
-      throw httpError(`El proveedor respondió con un formato no válido (HTTP ${response.status}).`, 502);
+      data = { raw: text.slice(0, 1000) };
     }
+
     if (!response.ok) {
-      const message = data?.error?.message || data?.message || data?.error || `HTTP ${response.status}`;
-      throw httpError(String(message), response.status);
+      const error = new Error(`HTTP ${response.status}`);
+      error.status = response.status;
+      error.data = data;
+      throw error;
     }
-    return data;
-  } catch (error) {
-    if (error.name === "AbortError") throw httpError("El proveedor agotó el tiempo de espera.", 504);
-    throw error;
+
+    return { data, headers: response.headers };
   } finally {
     clearTimeout(timer);
   }
 }
 
-function source(name, status, data = null, note = null) {
-  return { name, status, data, note, checkedAt: new Date().toISOString() };
-}
-
-async function safeSource(name, task) {
+async function safeSource(name, callback) {
   try {
-    return source(name, "ok", await task());
+    const result = await callback();
+
+    if (result === null || result === undefined) {
+      return {
+        name,
+        status: "no_data",
+        data: null,
+        checkedAt: new Date().toISOString()
+      };
+    }
+
+    return {
+      name,
+      status: "ok",
+      data: result,
+      checkedAt: new Date().toISOString()
+    };
   } catch (error) {
-    return source(name, "unavailable", null, error.message || "Proveedor no disponible.");
+    return {
+      name,
+      status: "unavailable",
+      data: null,
+      message: error.name === "AbortError"
+        ? "Tiempo de espera agotado"
+        : error.status
+          ? `Proveedor respondió HTTP ${error.status}`
+          : "No se pudo consultar el proveedor",
+      checkedAt: new Date().toISOString()
+    };
   }
 }
 
-async function abstractLookup(url, parameter, value, key) {
-  if (!key) throw httpError("API key no configurada en Render.", 503);
-  const target = new URL(url);
-  target.searchParams.set("api_key", key);
-  target.searchParams.set(parameter, value);
-  return fetchJson(target.toString());
+function notConfigured(name) {
+  return {
+    name,
+    status: "not_configured",
+    data: null,
+    message: "Proveedor sin credenciales configuradas",
+    checkedAt: new Date().toISOString()
+  };
+}
+
+async function cachedSource(key, name, callback) {
+  const existing = cacheGet(key);
+  if (existing) return { ...existing, cached: true };
+
+  const result = await safeSource(name, callback);
+  if (result.status === "ok" || result.status === "no_data") {
+    cacheSet(key, result);
+  }
+  return result;
 }
 
 function validEmail(value) {
-  return /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(value) && value.length <= 254;
+  return /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(value);
 }
 
-function isPublicIp(value) {
-  if (!net.isIP(value)) return false;
+function validDomain(value) {
+  const domain = value.toLowerCase().replace(/\.$/, "");
+  if (domain.length > 253 || domain.includes("://") || domain.includes("/")) return false;
+  return /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/.test(domain);
+}
+
+function publicIp(value) {
+  if (net.isIP(value) === 0) return false;
+
   try {
-    return ipaddr.parse(value).range() === "unicast";
+    let address = ipaddr.parse(value);
+    if (address.kind() === "ipv6" && address.isIPv4MappedAddress()) {
+      address = address.toIPv4Address();
+    }
+    return address.range() === "unicast";
   } catch {
     return false;
   }
 }
 
-async function emailTechnical(email) {
-  const domain = email.split("@").pop().toLowerCase();
-  const [mx, txt, dmarc] = await Promise.allSettled([
-    dns.resolveMx(domain),
-    dns.resolveTxt(domain),
-    dns.resolveTxt(`_dmarc.${domain}`)
-  ]);
+function normalizeDomain(value) {
+  let input = value.trim().toLowerCase();
+  try {
+    if (input.includes("://")) input = new URL(input).hostname;
+  } catch {
+    return "";
+  }
+  return input.replace(/^www\./, "").replace(/\.$/, "");
+}
 
-  const txtRows = txt.status === "fulfilled" ? txt.value.map(row => row.join("")) : [];
-  const dmarcRows = dmarc.status === "fulfilled" ? dmarc.value.map(row => row.join("")) : [];
+async function abstractLookup(type, value, key) {
+  if (!key) return null;
+
+  const endpoints = {
+    phone: "https://phonevalidation.abstractapi.com/v1/",
+    email: "https://emailvalidation.abstractapi.com/v1/",
+    ip: "https://ipgeolocation.abstractapi.com/v1/"
+  };
+
+  const parameter = {
+    phone: "phone",
+    email: "email",
+    ip: "ip_address"
+  }[type];
+
+  const url = new URL(endpoints[type]);
+  url.searchParams.set("api_key", key);
+  url.searchParams.set(parameter, value);
+
+  const result = await fetchJson(url.toString());
+  return result.data;
+}
+
+async function dnsRecords(domain) {
+  const tasks = [
+    ["A", () => dns.resolve4(domain)],
+    ["AAAA", () => dns.resolve6(domain)],
+    ["MX", () => dns.resolveMx(domain)],
+    ["NS", () => dns.resolveNs(domain)],
+    ["TXT", () => dns.resolveTxt(domain)],
+    ["CAA", () => dns.resolveCaa(domain)]
+  ];
+
+  const output = {};
+
+  await Promise.all(tasks.map(async ([name, fn]) => {
+    try {
+      output[name] = await fn();
+    } catch (error) {
+      output[name] = [];
+      output[`${name}_error`] = error.code || "DNS_ERROR";
+    }
+  }));
+
+  const txt = (output.TXT || []).flat().join(" ");
+  const dmarc = await safeDnsTxt(`_dmarc.${domain}`);
 
   return {
-    domain,
-    mx: mx.status === "fulfilled" ? mx.value : [],
-    mxFound: mx.status === "fulfilled" && mx.value.length > 0,
-    spf: txtRows.filter(row => row.toLowerCase().startsWith("v=spf1")),
-    dmarc: dmarcRows.filter(row => row.toLowerCase().startsWith("v=dmarc1")),
-    dmarcPolicy: dmarcRows.find(row => row.toLowerCase().startsWith("v=dmarc1"))?.match(/(?:^|;)\s*p\s*=\s*([^;]+)/i)?.[1] || null,
-    dnsWarnings: [
-      ...(mx.status === "rejected" ? ["No se pudieron obtener registros MX."] : []),
-      ...(txt.status === "rejected" ? ["No se pudieron obtener registros TXT del dominio."] : []),
-      ...(dmarc.status === "rejected" ? ["No se encontró o no se pudo consultar DMARC."] : [])
-    ],
-    limitation: "La configuración DNS no confirma que el buzón exista ni quién controla la cuenta."
+    ...output,
+    SPF: txt.includes("v=spf1") ? txt.match(/v=spf1[^"]*/)?.[0] || "Encontrado" : null,
+    DMARC: dmarc
   };
 }
 
-async function domainRdap(domain) {
-  return fetchJson(`https://rdap.org/domain/${encodeURIComponent(domain)}`);
-}
-
-async function ipRdap(ip) {
-  return fetchJson(`https://rdap.org/ip/${encodeURIComponent(ip)}`);
-}
-
-async function ipInfo(ip) {
-  const token = process.env.IPINFO_TOKEN;
-  if (!token) throw httpError("IPINFO_TOKEN no configurado.", 503);
-  return fetchJson(`https://api.ipinfo.io/lite/${encodeURIComponent(ip)}?token=${encodeURIComponent(token)}`);
-}
-
-async function abuseIpDb(ip) {
-  const key = process.env.ABUSEIPDB_API_KEY;
-  if (!key) throw httpError("ABUSEIPDB_API_KEY no configurado.", 503);
-  return fetchJson(`https://api.abuseipdb.com/api/v2/check?ipAddress=${encodeURIComponent(ip)}&maxAgeInDays=90`, {
-    headers: { Key: key }
-  });
-}
-
-async function virusTotalIp(ip) {
-  const key = process.env.VIRUSTOTAL_API_KEY;
-  if (!key) throw httpError("VIRUSTOTAL_API_KEY no configurado.", 503);
-  return fetchJson(`https://www.virustotal.com/api/v3/ip_addresses/${encodeURIComponent(ip)}`, {
-    headers: { "x-apikey": key }
-  });
-}
-
-async function ipAtlas(ip) {
-  const headers = process.env.IP_ATLAS_API_KEY ? { "X-API-Key": process.env.IP_ATLAS_API_KEY } : {};
-  return fetchJson(`https://api.ip-atlas.io/json/${encodeURIComponent(ip)}`, { headers });
-}
-
-async function ipDb(ip) {
-  const key = process.env.IP_DB_API_KEY;
-  if (!key) throw httpError("IP_DB_API_KEY no configurado.", 503);
-  return fetchJson(`https://api.ip-db.com/v1/check/${encodeURIComponent(ip)}`, {
-    headers: { Key: key }
-  });
-}
-
-async function couryoVerify(email) {
-  const headers = process.env.COURYO_API_KEY ? { Authorization: `Bearer ${process.env.COURYO_API_KEY}` } : {};
-  return fetchJson(`https://api.couryo.com/v1/tools/verify-email?email=${encodeURIComponent(email)}`, { headers });
-}
-
-async function couryoDomain(domain) {
-  const headers = process.env.COURYO_API_KEY ? { Authorization: `Bearer ${process.env.COURYO_API_KEY}` } : {};
-  return fetchJson(`https://api.couryo.com/v1/tools/check-domain?domain=${encodeURIComponent(domain)}`, { headers });
-}
-
-async function certificateTransparency(domain) {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
+async function safeDnsTxt(host) {
   try {
-    const response = await fetch(`https://crt.sh/?q=${encodeURIComponent("%." + domain)}&output=json`, {
-      signal: controller.signal
-    });
-    if (!response.ok) throw httpError(`crt.sh respondió HTTP ${response.status}.`, 502);
-    return await response.json();
-  } finally {
-    clearTimeout(timer);
+    const records = await dns.resolveTxt(host);
+    return records.map(record => record.join(""));
+  } catch {
+    return [];
   }
 }
 
-app.get("/", (_req, res) => {
-  res.json({ ok: true, service: "lec-global", version: "1.2.0", message: "Servidor LEC activo." });
-});
+async function rdapLookup(type, value) {
+  const endpoint = type === "ip"
+    ? `https://rdap.org/ip/${encodeURIComponent(value)}`
+    : `https://rdap.org/domain/${encodeURIComponent(value)}`;
 
-app.get("/health", (_req, res) => {
-  res.json({ ok: true, service: "lec-global", version: "1.2.0", timestamp: new Date().toISOString() });
-});
+  const result = await fetchJson(endpoint);
+  const data = result.data;
 
-app.get("/api/integrations/status", (_req, res) => {
+  return {
+    handle: data.handle || null,
+    name: data.name || null,
+    type: data.objectClassName || null,
+    country: data.country || null,
+    startAddress: data.startAddress || null,
+    endAddress: data.endAddress || null,
+    events: data.events || [],
+    entities: (data.entities || []).map(entity => ({
+      roles: entity.roles || [],
+      handle: entity.handle || null
+    }))
+  };
+}
+
+async function ipAtlas(ip) {
+  const headers = {};
+  if (process.env.IP_ATLAS_API_KEY) {
+    headers["X-API-Key"] = process.env.IP_ATLAS_API_KEY;
+  }
+  const result = await fetchJson(`https://api.ip-atlas.io/json/${encodeURIComponent(ip)}`, { headers });
+  return result.data;
+}
+
+async function ipDb(ip) {
+  if (!process.env.IP_DB_API_KEY) return null;
+  const result = await fetchJson(`https://api.ip-db.com/v1/check/${encodeURIComponent(ip)}`, {
+    headers: { Key: process.env.IP_DB_API_KEY }
+  });
+  return result.data;
+}
+
+async function ipInfo(ip) {
+  if (!process.env.IPINFO_TOKEN) return null;
+  const url = `https://api.ipinfo.io/lite/${encodeURIComponent(ip)}?token=${encodeURIComponent(process.env.IPINFO_TOKEN)}`;
+  const result = await fetchJson(url);
+  return result.data;
+}
+
+async function abuseIpDb(ip) {
+  if (!process.env.ABUSEIPDB_API_KEY) return null;
+  const url = new URL("https://api.abuseipdb.com/api/v2/check");
+  url.searchParams.set("ipAddress", ip);
+  url.searchParams.set("maxAgeInDays", "90");
+
+  const result = await fetchJson(url.toString(), {
+    headers: { Key: process.env.ABUSEIPDB_API_KEY }
+  });
+  return result.data;
+}
+
+async function virusTotal(type, value) {
+  if (!process.env.VIRUSTOTAL_API_KEY) return null;
+
+  let endpoint;
+
+  if (type === "ip") {
+    endpoint = `https://www.virustotal.com/api/v3/ip_addresses/${encodeURIComponent(value)}`;
+  } else if (type === "hash") {
+    endpoint = `https://www.virustotal.com/api/v3/files/${encodeURIComponent(value)}`;
+  } else {
+    const id = Buffer.from(value).toString("base64")
+      .replace(/=/g, "")
+      .replace(/\+/g, "-")
+      .replace(/\//g, "_");
+    endpoint = `https://www.virustotal.com/api/v3/urls/${id}`;
+  }
+
+  const result = await fetchJson(endpoint, {
+    headers: { "x-apikey": process.env.VIRUSTOTAL_API_KEY }
+  });
+
+  return result.data;
+}
+
+async function shodanInternetDb(ip) {
+  const result = await fetchJson(`https://internetdb.shodan.io/${encodeURIComponent(ip)}`);
+  return result.data;
+}
+
+async function ripeNetwork(ip) {
+  const result = await fetchJson(
+    `https://stat.ripe.net/data/network-info/data.json?resource=${encodeURIComponent(ip)}`
+  );
+  return result.data;
+}
+
+async function veriphone(phone) {
+  if (!process.env.VERIPHONE_API_KEY) return null;
+
+  const url = new URL("https://api.veriphone.io/v3/verify");
+  url.searchParams.set("phone", phone);
+
+  if (process.env.VERIPHONE_CURRENT_LOOKUP === "true") {
+    url.searchParams.set("mode", "current");
+  }
+
+  const result = await fetchJson(url.toString(), {
+    headers: { Authorization: `Bearer ${process.env.VERIPHONE_API_KEY}` }
+  });
+
+  return result.data;
+}
+
+async function xposedEmail(email) {
+  const result = await fetchJson(
+    `https://api.xposedornot.com/v1/check-email/${encodeURIComponent(email)}`
+  );
+  return result.data;
+}
+
+async function certSpotter(domain) {
+  const url = new URL("https://api.certspotter.com/v1/issuances");
+  url.searchParams.set("domain", domain);
+  url.searchParams.set("include_subdomains", "true");
+  url.searchParams.append("expand", "dns_names");
+  url.searchParams.append("expand", "issuer");
+
+  const headers = {};
+  if (process.env.CERTSPOTTER_API_KEY) {
+    headers.Authorization = `Bearer ${process.env.CERTSPOTTER_API_KEY}`;
+  }
+
+  const result = await fetchJson(url.toString(), { headers });
+  return result.data;
+}
+
+async function malwareBazaar(hash) {
+  if (!process.env.MALWAREBAZAAR_AUTH_KEY) return null;
+
+  const body = new URLSearchParams({
+    query: "get_info",
+    hash
+  });
+
+  const result = await fetchJson("https://mb-api.abuse.ch/api/v1/", {
+    method: "POST",
+    headers: {
+      "Auth-Key": process.env.MALWAREBAZAAR_AUTH_KEY,
+      "Content-Type": "application/x-www-form-urlencoded"
+    },
+    body
+  });
+
+  return result.data;
+}
+
+async function urlHaus(url) {
+  if (!process.env.URLHAUS_AUTH_KEY) return null;
+
+  const body = new URLSearchParams({ url });
+  const result = await fetchJson("https://urlhaus-api.abuse.ch/v1/url/", {
+    method: "POST",
+    headers: {
+      "Auth-Key": process.env.URLHAUS_AUTH_KEY,
+      "Content-Type": "application/x-www-form-urlencoded"
+    },
+    body
+  });
+
+  return result.data;
+}
+
+app.get("/", (req, res) => {
   res.json({
-    ok: true,
-    version: "1.2.0",
+    service: "lec-global",
+    version: "2.0.0",
+    status: "online",
+    modules: ["phone", "email", "ip", "domain", "url", "hash"],
+    timestamp: new Date().toISOString()
+  });
+});
+
+app.get("/health", (req, res) => {
+  res.json({ status: "ok", service: "lec-global", version: "2.0.0" });
+});
+
+app.get("/api/integrations/status", (req, res) => {
+  res.json({
+    version: "2.0.0",
     providers: {
       abstractPhone: Boolean(process.env.PHONE_API_KEY),
       abstractEmail: Boolean(process.env.EMAIL_API_KEY),
       abstractIp: Boolean(process.env.IP_API_KEY),
-      ipinfoLite: Boolean(process.env.IPINFO_TOKEN),
+      veriphone: Boolean(process.env.VERIPHONE_API_KEY),
+      xposedOrNot: true,
+      ipAtlas: true,
+      ipDb: Boolean(process.env.IP_DB_API_KEY),
+      ipInfo: Boolean(process.env.IPINFO_TOKEN),
       abuseIpDb: Boolean(process.env.ABUSEIPDB_API_KEY),
       virusTotal: Boolean(process.env.VIRUSTOTAL_API_KEY),
-      ipAtlas: true,
-      ipAtlasKey: Boolean(process.env.IP_ATLAS_API_KEY),
-      ipDb: Boolean(process.env.IP_DB_API_KEY),
-      couryo: true,
-      couryoKey: Boolean(process.env.COURYO_API_KEY)
+      shodanInternetDb: true,
+      ripeStat: true,
+      certSpotter: true,
+      malwareBazaar: Boolean(process.env.MALWAREBAZAAR_AUTH_KEY),
+      urlHaus: Boolean(process.env.URLHAUS_AUTH_KEY),
+      rdap: true,
+      dns: true
     },
-    builtIn: ["phone-format-validation", "email-domain-dns", "ip-rdap"],
-    note: "Las credenciales solo se leen desde variables de entorno del servidor. Los indicadores se analizan mediante señales técnicas públicas."
+    modules: ["phone", "email", "ip", "domain", "url", "hash"]
   });
 });
 
 app.post("/api/phone", async (req, res) => {
-  const value = getValue(req);
+  const input = getValue(req, "valor", "value", "phone");
+  if (!input) return res.status(400).json({ error: "Ingresá un número telefónico." });
 
-  if (!value) {
-    return res.status(400).json({ ok: false, error: "Falta indicar el número de teléfono." });
-  }
-
-  const parsed = parsePhoneNumberFromString(value);
+  const parsed = parsePhoneNumberFromString(input);
 
   if (!parsed) {
-    return res.status(400).json({
-      ok: false,
-      error: "No se pudo interpretar el número. Incluí el código internacional, por ejemplo +54."
-    });
+    return res.status(400).json({ error: "No se pudo interpretar el número. Usá el prefijo internacional." });
   }
 
-  const localValidation = {
-    internationalFormat: parsed.formatInternational(),
-    nationalFormat: parsed.formatNational(),
-    country: parsed.country || null,
-    countryCallingCode: parsed.countryCallingCode,
-    numberType: parsed.getType() || "unknown",
-    isPossible: parsed.isPossible(),
-    isValid: parsed.isValid(),
-    note: "La validez del formato no confirma que la línea esté activa, quién la utiliza ni su ubicación."
+  const phone = parsed.number;
+  const cacheKey = `phone:${phone}`;
+  const existing = cacheGet(cacheKey);
+  if (existing) return res.json({ ...existing, cached: true });
+
+  const sources = await Promise.all([
+    safeSource("Phone format validation", async () => ({
+      input,
+      international: phone,
+      national: parsed.formatNational(),
+      country: parsed.country || null,
+      countryCallingCode: parsed.countryCallingCode,
+      type: parsed.getType() || "unknown",
+      possible: parsed.isPossible(),
+      valid: parsed.isValid()
+    })),
+    process.env.PHONE_API_KEY
+      ? safeSource("Abstract Phone Validation", () => abstractLookup("phone", phone, process.env.PHONE_API_KEY))
+      : Promise.resolve(notConfigured("Abstract Phone Validation")),
+    process.env.VERIPHONE_API_KEY
+      ? cachedSource(`veriphone:${phone}`, "Veriphone", () => veriphone(phone))
+      : Promise.resolve(notConfigured("Veriphone"))
+  ]);
+
+  const response = {
+    success: true,
+    module: "phone",
+    input,
+    normalized: phone,
+    sources,
+    generatedAt: new Date().toISOString()
   };
 
-  const provider = await safeSource("Abstract Phone Validation", () =>
-    abstractLookup("https://phonevalidation.abstractapi.com/v1/", "phone", value, process.env.PHONE_API_KEY)
-  );
-
-  res.json({
-    ok: true,
-    type: "phone",
-    input: value,
-    generatedAt: new Date().toISOString(),
-    localValidation,
-    sources: [provider],
-    assessment: {
-      confidence: parsed.isValid() ? "formato válido según libphonenumber" : "formato no confirmado",
-      identityLookup: false
-    }
-  });
+  cacheSet(cacheKey, response);
+  res.json(response);
 });
 
 app.post("/api/email", async (req, res) => {
-  const value = getValue(req);
+  const email = getValue(req, "valor", "value", "email").toLowerCase();
 
-  if (!validEmail(value)) {
-    return res.status(400).json({ ok: false, error: "Ingresá una dirección de correo con formato válido." });
+  if (!validEmail(email)) {
+    return res.status(400).json({ error: "Correo electrónico no válido." });
   }
 
-  const domain = value.split("@").pop().toLowerCase();
+  const domain = email.split("@")[1];
+  const cacheKey = `email:${email}`;
+  const existing = cacheGet(cacheKey);
+  if (existing) return res.json({ ...existing, cached: true });
 
-  const [abstract, couryo, domainCheck, technical, rdap, certs] = await Promise.all([
-    safeSource("Abstract Email Reputation", () =>
-      abstractLookup("https://emailreputation.abstractapi.com/v1/", "email", value, process.env.EMAIL_API_KEY)
-    ),
-    safeSource("Couryo Email Verification", () => couryoVerify(value)),
-    safeSource("Couryo Domain Check", () => couryoDomain(domain)),
-    safeSource("DNS del dominio", () => emailTechnical(value)),
-    safeSource("RDAP del dominio", () => domainRdap(domain)),
-    safeSource("Certificate Transparency (crt.sh)", () => certificateTransparency(domain))
+  const sources = await Promise.all([
+    process.env.EMAIL_API_KEY
+      ? safeSource("Abstract Email Reputation", () => abstractLookup("email", email, process.env.EMAIL_API_KEY))
+      : Promise.resolve(notConfigured("Abstract Email Reputation")),
+    cachedSource(`xon:${email}`, "XposedOrNot", () => xposedEmail(email)),
+    safeSource("Email DNS", () => dnsRecords(domain)),
+    safeSource("Domain RDAP", () => rdapLookup("domain", domain))
   ]);
 
-  res.json({
-    ok: true,
-    type: "email",
-    input: value,
-    generatedAt: new Date().toISOString(),
-    sources: [abstract, couryo, domainCheck, technical, rdap, certs],
-    assessment: {
-      domain,
-      scope: "Reputación de la dirección y señales técnicas públicas del dominio.",
-      limitations: [
-        "No se accede al buzón.",
-        "No se buscan cuentas privadas ni perfiles personales.",
-        "DNS/MX/SPF/DMARC no prueban por sí solos que el buzón exista o quién lo controla."
-      ]
-    }
-  });
+  const response = {
+    success: true,
+    module: "email",
+    input: email,
+    domain,
+    sources,
+    generatedAt: new Date().toISOString()
+  };
+
+  cacheSet(cacheKey, response);
+  res.json(response);
 });
 
 app.post("/api/ip", async (req, res) => {
-  const value = getValue(req);
+  const ip = getValue(req, "valor", "value", "ip");
 
-  if (!value || net.isIP(value) === 0) {
-    return res.status(400).json({ ok: false, error: "Ingresá una dirección IPv4 o IPv6 válida." });
+  if (!publicIp(ip)) {
+    return res.status(400).json({ error: "Ingresá una dirección IP pública válida." });
   }
 
-  if (!isPublicIp(value)) {
-    return res.status(400).json({ ok: false, error: "El análisis externo solo admite direcciones IP públicas." });
-  }
+  const cacheKey = `ip:${ip}`;
+  const existing = cacheGet(cacheKey);
+  if (existing) return res.json({ ...existing, cached: true });
 
-  const [abstract, atlas, ipdb, rdap, info, abuse, vt] = await Promise.all([
-    safeSource("Abstract IP Intelligence", () =>
-      abstractLookup("https://ip-intelligence.abstractapi.com/v1/", "ip_address", value, process.env.IP_API_KEY)
-    ),
-    safeSource("IP-Atlas", () => ipAtlas(value)),
-    safeSource("IP-DB Reputation", () => ipDb(value)),
-    safeSource("RDAP", () => ipRdap(value)),
-    safeSource("IPinfo Lite", () => ipInfo(value)),
-    safeSource("AbuseIPDB", () => abuseIpDb(value)),
-    safeSource("VirusTotal", () => virusTotalIp(value))
+  const sources = await Promise.all([
+    cachedSource(`atlas:${ip}`, "IP-Atlas", () => ipAtlas(ip)),
+    process.env.IP_DB_API_KEY
+      ? cachedSource(`ipdb:${ip}`, "IP-DB", () => ipDb(ip))
+      : Promise.resolve(notConfigured("IP-DB")),
+    process.env.IPINFO_TOKEN
+      ? cachedSource(`ipinfo:${ip}`, "IPinfo Lite", () => ipInfo(ip))
+      : Promise.resolve(notConfigured("IPinfo Lite")),
+    process.env.ABUSEIPDB_API_KEY
+      ? cachedSource(`abuse:${ip}`, "AbuseIPDB", () => abuseIpDb(ip))
+      : Promise.resolve(notConfigured("AbuseIPDB")),
+    process.env.VIRUSTOTAL_API_KEY
+      ? cachedSource(`vt-ip:${ip}`, "VirusTotal", () => virusTotal("ip", ip))
+      : Promise.resolve(notConfigured("VirusTotal")),
+    cachedSource(`rdap-ip:${ip}`, "IP RDAP", () => rdapLookup("ip", ip)),
+    cachedSource(`shodan:${ip}`, "Shodan InternetDB", () => shodanInternetDb(ip)),
+    cachedSource(`ripe:${ip}`, "RIPEstat Network", () => ripeNetwork(ip))
   ]);
 
-  res.json({
-    ok: true,
-    type: "ip",
-    input: value,
-    generatedAt: new Date().toISOString(),
-    sources: [abstract, atlas, ipdb, rdap, info, abuse, vt],
-    assessment: {
-      scope: "Inteligencia técnica pasiva sobre una IP pública.",
-      limitations: [
-        "La geolocalización IP es aproximada y no identifica una dirección física.",
-        "No se realizan escaneos de puertos ni intentos de acceso.",
-        "Una IP puede ser compartida, dinámica, VPN, proxy o infraestructura de nube."
-      ]
-    }
+  const response = {
+    success: true,
+    module: "ip",
+    input: ip,
+    sources,
+    generatedAt: new Date().toISOString()
+  };
+
+  cacheSet(cacheKey, response);
+  res.json(response);
+});
+
+app.post("/api/domain", async (req, res) => {
+  const input = getValue(req, "valor", "value", "domain");
+  const domain = normalizeDomain(input);
+
+  if (!validDomain(domain)) {
+    return res.status(400).json({ error: "Dominio no válido." });
+  }
+
+  const cacheKey = `domain:${domain}`;
+  const existing = cacheGet(cacheKey);
+  if (existing) return res.json({ ...existing, cached: true });
+
+  const sources = await Promise.all([
+    safeSource("DNS Records", () => dnsRecords(domain)),
+    cachedSource(`rdap-domain:${domain}`, "Domain RDAP", () => rdapLookup("domain", domain)),
+    cachedSource(`certspotter:${domain}`, "Cert Spotter CT", () => certSpotter(domain))
+  ]);
+
+  const response = {
+    success: true,
+    module: "domain",
+    input,
+    domain,
+    sources,
+    generatedAt: new Date().toISOString()
+  };
+
+  cacheSet(cacheKey, response);
+  res.json(response);
+});
+
+app.post("/api/url", async (req, res) => {
+  const input = getValue(req, "valor", "value", "url");
+
+  let parsed;
+  try {
+    parsed = new URL(input);
+  } catch {
+    return res.status(400).json({ error: "URL no válida." });
+  }
+
+  if (!["http:", "https:"].includes(parsed.protocol) || parsed.username || parsed.password) {
+    return res.status(400).json({ error: "Solo se admiten URLs HTTP o HTTPS sin credenciales incrustadas." });
+  }
+
+  const normalized = parsed.toString();
+  const cacheKey = `url:${crypto.createHash("sha256").update(normalized).digest("hex")}`;
+  const existing = cacheGet(cacheKey);
+  if (existing) return res.json({ ...existing, cached: true });
+
+  const sources = await Promise.all([
+    process.env.VIRUSTOTAL_API_KEY
+      ? cachedSource(`vt-url:${cacheKey}`, "VirusTotal URL", () => virusTotal("url", normalized))
+      : Promise.resolve(notConfigured("VirusTotal URL")),
+    process.env.URLHAUS_AUTH_KEY
+      ? cachedSource(`urlhaus:${cacheKey}`, "URLhaus", () => urlHaus(normalized))
+      : Promise.resolve(notConfigured("URLhaus"))
+  ]);
+
+  const response = {
+    success: true,
+    module: "url",
+    input: normalized,
+    hostname: parsed.hostname,
+    sources,
+    generatedAt: new Date().toISOString()
+  };
+
+  cacheSet(cacheKey, response);
+  res.json(response);
+});
+
+app.post("/api/hash", async (req, res) => {
+  const hash = getValue(req, "valor", "value", "hash").toLowerCase();
+
+  if (!/^[a-f0-9]{64}$/.test(hash)) {
+    return res.status(400).json({ error: "Ingresá un hash SHA-256 válido de 64 caracteres hexadecimales." });
+  }
+
+  const cacheKey = `hash:${hash}`;
+  const existing = cacheGet(cacheKey);
+  if (existing) return res.json({ ...existing, cached: true });
+
+  const sources = await Promise.all([
+    process.env.VIRUSTOTAL_API_KEY
+      ? cachedSource(`vt-hash:${hash}`, "VirusTotal File Hash", () => virusTotal("hash", hash))
+      : Promise.resolve(notConfigured("VirusTotal File Hash")),
+    process.env.MALWAREBAZAAR_AUTH_KEY
+      ? cachedSource(`mb:${hash}`, "MalwareBazaar", () => malwareBazaar(hash))
+      : Promise.resolve(notConfigured("MalwareBazaar"))
+  ]);
+
+  const response = {
+    success: true,
+    module: "hash",
+    input: hash,
+    algorithm: "SHA-256",
+    sources,
+    generatedAt: new Date().toISOString()
+  };
+
+  cacheSet(cacheKey, response);
+  res.json(response);
+});
+
+app.use((req, res) => {
+  res.status(404).json({
+    error: "not_found",
+    message: "La ruta solicitada no existe."
   });
 });
 
-app.use((err, _req, res, _next) => {
-  const status = Number(err.status) || 500;
-  res.status(status).json({
-    ok: false,
-    error: status >= 500 ? (err.message || "Error interno del servidor.") : err.message
+app.use((error, req, res, next) => {
+  res.status(500).json({
+    error: "internal_error",
+    message: "Error interno del servidor."
   });
 });
 
-app.use((_req, res) => res.status(404).json({ ok: false, error: "Ruta no encontrada." }));
+app.listen(PORT, () => {
+  console.log(`LEC Global 2.0.0 activo en el puerto ${PORT}`);
+});
 
-app.listen(PORT, () => console.log(`Servidor LEC Global 1.2.0 activo en el puerto ${PORT}`));
-
+        
