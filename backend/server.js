@@ -6,7 +6,7 @@ const { parsePhoneNumberFromString } = require("libphonenumber-js/max");
 const ipaddr = require("ipaddr.js");
 
 const app = express();
-const VERSION = "2.1.1";
+const VERSION = "2.2.0";
 const PORT = Number(process.env.PORT || 3000);
 const TIMEOUT = Math.max(1000, Number(process.env.PROVIDER_TIMEOUT_MS || 9000));
 const RATE_LIMIT = Math.max(1, Number(process.env.RATE_LIMIT_PER_MINUTE || 30));
@@ -23,6 +23,7 @@ const allowedOrigins = new Set(
 
 const requests = new Map();
 const cache = new Map();
+let requestCounter = 0;
 
 app.use((req, res, next) => {
   const origin = req.headers.origin;
@@ -34,6 +35,9 @@ app.use((req, res, next) => {
 
   res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
   res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization");
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.setHeader("Referrer-Policy", "no-referrer");
+  res.setHeader("X-Frame-Options", "DENY");
 
   if (req.method === "OPTIONS") return res.sendStatus(204);
 
@@ -43,10 +47,13 @@ app.use((req, res, next) => {
 app.use(express.json({ limit: "20kb" }));
 
 app.use((req, res, next) => {
+  if (!req.path.startsWith("/api/")) return next();
+
   const now = Date.now();
   const key = req.ip || req.socket.remoteAddress || "unknown";
+  requestCounter++;
 
-  if (requests.size > 5000) {
+  if (requestCounter % 100 === 0 || requests.size > 5000) {
     for (const [address, entry] of requests) {
       if (now > entry.reset) requests.delete(address);
     }
@@ -66,9 +73,11 @@ app.use((req, res, next) => {
   requests.set(key, entry);
 
   if (entry.count > RATE_LIMIT) {
+    res.setHeader("Retry-After", String(Math.max(1, Math.ceil((entry.reset - now) / 1000))));
     return res.status(429).json({
       error: "rate_limit",
-      message: "Demasiadas consultas. Esperá un minuto."
+      message: "Demasiadas consultas. Esperá un minuto.",
+      retryAfterSeconds: Math.max(1, Math.ceil((entry.reset - now) / 1000))
     });
   }
 
@@ -109,35 +118,84 @@ function cacheSet(key, value) {
   });
 
   if (cache.size > 1000) {
-    const first = cache.keys().next().value;
-    if (first) cache.delete(first);
+    const now = Date.now();
+
+    for (const [key, item] of cache) {
+      if (now > item.expires) cache.delete(key);
+    }
+
+    while (cache.size > 1000) {
+      const first = cache.keys().next().value;
+      if (!first) break;
+      cache.delete(first);
+    }
   }
 }
 
 async function fetchJson(url, options = {}) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), TIMEOUT);
+  const maxBytes = 1024 * 1024;
 
   try {
     const response = await fetch(url, {
       ...options,
       signal: controller.signal,
+      redirect: "error",
       headers: {
         Accept: "application/json",
-        "User-Agent": "LEC-Global/2.1",
+        "User-Agent": "LEC-Global/2.2",
         ...(options.headers || {})
       }
     });
 
-    const text = await response.text();
+    const declaredLength = Number(response.headers.get("content-length") || 0);
+
+    if (declaredLength > maxBytes) {
+      const error = new Error("La respuesta del proveedor supera el límite permitido");
+      error.code = "RESPONSE_TOO_LARGE";
+      throw error;
+    }
+
+    let text = "";
+
+    if (response.body) {
+      const reader = response.body.getReader();
+      const chunks = [];
+      let received = 0;
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        received += value.byteLength;
+
+        if (received > maxBytes) {
+          await reader.cancel();
+          const error = new Error("La respuesta del proveedor supera el límite permitido");
+          error.code = "RESPONSE_TOO_LARGE";
+          throw error;
+        }
+
+        chunks.push(value);
+      }
+
+      const combined = new Uint8Array(received);
+      let offset = 0;
+
+      for (const chunk of chunks) {
+        combined.set(chunk, offset);
+        offset += chunk.byteLength;
+      }
+
+      text = new TextDecoder().decode(combined);
+    }
+
     let data = {};
 
     try {
       data = text ? JSON.parse(text) : {};
     } catch {
-      data = {
-        raw: text.slice(0, 1000)
-      };
+      data = { raw: text.slice(0, 1000) };
     }
 
     if (!response.ok) {
@@ -146,10 +204,7 @@ async function fetchJson(url, options = {}) {
       throw error;
     }
 
-    return {
-      data,
-      headers: response.headers
-    };
+    return { data, headers: response.headers };
   } finally {
     clearTimeout(timer);
   }
@@ -180,6 +235,9 @@ async function safeSource(name, callback) {
 
     if (error.name === "AbortError") {
       message = "Tiempo de espera agotado";
+    } else if (error.code === "RESPONSE_TOO_LARGE") {
+      status = "provider_error";
+      message = "La respuesta del proveedor superó el tamaño permitido";
     } else if (error.status === 404) {
       status = "no_data";
       message = "No se encontraron registros";
@@ -225,8 +283,7 @@ async function cachedSource(key, name, callback) {
   }
 
   const result = await safeSource(name, callback);
-
-  if (result.status === "ok" || result.status === "no_data") {
+if (result.status === "ok" || result.status === "no_data") {
     cacheSet(key, result);
   }
 
@@ -475,7 +532,7 @@ async function abuseIpDb(ip) {
     headers: {
       Key: process.env.ABUSEIPDB_API_KEY
     }
-  });
+});
 
   return result.data;
 }
@@ -659,12 +716,27 @@ app.get("/api/integrations/status", (req, res) => {
     dns: true
   };
 
-  const providerDetails = Object.entries(providers).map(([name, configured]) => ({
-    name,
-    implemented: true,
-    configured,
-    access: configured ? "configured" : "public_or_not_configured"
-  }));
+  const credentialedProviders = new Set([
+    "abstractPhone", "abstractEmail", "abstractIp", "veriphone", "ipDb",
+    "ipInfo", "abuseIpDb", "virusTotal", "malwareBazaar", "urlHaus"
+  ]);
+
+  const providerDetails = Object.entries(providers).map(([name, enabled]) => {
+    const credentialRequired = credentialedProviders.has(name);
+    const configured = credentialRequired ? enabled : false;
+
+    return {
+      name,
+      implemented: true,
+      enabled: credentialRequired ? enabled : true,
+      credentialRequired,
+      configured,
+      publicAccess: !credentialRequired,
+      access: credentialRequired
+        ? configured ? "configured" : "credentials_required"
+        : "public"
+    };
+  });
 
   res.json({
     version: VERSION,
@@ -689,6 +761,17 @@ app.post("/api/phone", asyncHandler(async (req, res) => {
   if (!parsed) {
     return res.status(400).json({
       error: "No se pudo interpretar el número. Usá el prefijo internacional."
+    });
+  }
+
+  if (!parsed.isValid()) {
+    return res.status(422).json({
+      error: "El número tiene un formato interpretable, pero no supera la validación del plan de numeración.",
+      input,
+      normalized: parsed.number,
+      possible: parsed.isPossible(),
+      valid: false,
+      country: parsed.country || null
     });
   }
 
@@ -725,7 +808,7 @@ app.post("/api/phone", asyncHandler(async (req, res) => {
           `veriphone:${phone}`,
           "Veriphone",
           () => veriphone(phone)
-        )
+)
       : Promise.resolve(notConfigured("Veriphone"))
   ]);
 
@@ -975,7 +1058,7 @@ app.post("/api/url", asyncHandler(async (req, res) => {
 
   const cacheKey = `url:${crypto
     .createHash("sha256")
-    .update(normalized)
+.update(normalized)
     .digest("hex")}`;
 
   const existing = cacheGet(cacheKey);
@@ -1103,3 +1186,4 @@ app.use((error, req, res, next) => {
 app.listen(PORT, () => {
   console.log(`LEC Global ${VERSION} activo en el puerto ${PORT}`);
 });
+ 
