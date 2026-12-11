@@ -6,7 +6,7 @@ const { parsePhoneNumberFromString } = require("libphonenumber-js/max");
 const ipaddr = require("ipaddr.js");
 
 const app = express();
-const VERSION = "2.3.0";
+const VERSION = "2.4.0";
 const PORT = Number(process.env.PORT || 3000);
 const TIMEOUT = Math.max(1000, Number(process.env.PROVIDER_TIMEOUT_MS || 9000));
 const RATE_LIMIT = Math.max(1, Number(process.env.RATE_LIMIT_PER_MINUTE || 30));
@@ -733,7 +733,7 @@ app.get("/api/integrations/status", (req, res) => {
     abstractEmail: Boolean(process.env.EMAIL_API_KEY),
     emailRep: true,
     xposedOrNotAnalytics: true,
-    gravatarPublicProfile: true;
+    gravatarPublicProfile: true,
     abstractIp: Boolean(process.env.IP_API_KEY),
     veriphone: Boolean(process.env.VERIPHONE_API_KEY),
     xposedOrNot: true,
@@ -865,9 +865,7 @@ app.post("/api/email", asyncHandler(async (req, res) => {
   const email = getValue(req, "valor", "value", "email").toLowerCase();
 
   if (!validEmail(email)) {
-    return res.status(400).json({
-      error: "Correo electrónico no válido."
-    });
+    return res.status(400).json({ error: "Correo electrónico no válido." });
   }
 
   const domain = email.split("@")[1];
@@ -875,91 +873,109 @@ app.post("/api/email", asyncHandler(async (req, res) => {
   const existing = cacheGet(cacheKey);
 
   if (existing) {
-    return res.json({
-      ...existing,
-      cached: true
-    });
+    return res.json({ ...existing, cached: true });
   }
 
   const sources = await Promise.all([
     process.env.EMAIL_API_KEY
-      ? cachedSource(
-          `abstract-email:${email}`,
-          "Abstract Email Reputation",
-          () => abstractLookup("email", email, process.env.EMAIL_API_KEY)
-        )
-      : Promise.resolve(notConfigured("Abstract Email Reputation")),
-    cachedSource(
-      `emailrep:${email}`,
-      "EmailRep Reputation & Public Signals",
-      () => emailRep(email)
-    ),
-    cachedSource(
-      `xon:${email}`,
-      "XposedOrNot Breach Check",
-      () => xposedEmail(email)
-    ),
-    cachedSource(
-      `xon-analytics:${email}`,
-      "XposedOrNot Breach Analytics",
-      async () => {
-        const url = new URL("https://api.xposedornot.com/v1/breach-analytics");
-        url.searchParams.set("email", email);
-        const result = await fetchJson(url.toString());
-        return result.data;
-      }
-    ),
-    safeSource(
-      "Email DNS Security",
-      () => dnsRecords(domain)
-    ),
-    cachedSource(
-      `rdap-domain:${domain}`,
-      "Domain Registration RDAP",
-      () => rdapLookup("domain", domain)
-    ),
-    cachedSource(
-      `gravatar:${email}`,
-      "Gravatar Public Profile",
-      () => gravatarProfile(email)
-    )
+      ? cachedSource(`abstract-email:${email}`, "Email validation", () =>
+          abstractLookup("email", email, process.env.EMAIL_API_KEY))
+      : Promise.resolve(notConfigured("Email validation")),
+    cachedSource(`emailrep:${email}`, "Email reputation", () => emailRep(email)),
+    cachedSource(`xon:${email}`, "Breach exposure", () => xposedEmail(email)),
+    cachedSource(`xon-analytics:${email}`, "Breach analytics", async () => {
+      const url = new URL("https://api.xposedornot.com/v1/breach-analytics");
+      url.searchParams.set("email", email);
+      const result = await fetchJson(url.toString());
+      return result.data;
+    }),
+    safeSource("Email domain security", () => dnsRecords(domain)),
+    cachedSource(`rdap-domain:${domain}`, "Domain registration metadata", () =>
+      rdapLookup("domain", domain)),
+    cachedSource(`gravatar:${email}`, "Public opt-in profile", () =>
+      gravatarProfile(email))
   ]);
 
-  const sourceData = Object.fromEntries(
-    sources.map(source => [source.name, source])
+  const byName = Object.fromEntries(sources.map(item => [item.name, item]));
+  const reputation = byName["Email reputation"]?.data || null;
+  const breach = byName["Breach exposure"]?.data || null;
+  const analytics = byName["Breach analytics"]?.data || null;
+  const gravatar = byName["Public opt-in profile"]?.data || null;
+  const dns = byName["Email domain security"]?.data || null;
+  const rdap = byName["Domain registration metadata"]?.data || null;
+  const registration = (rdap?.events || []).find(event =>
+    /registration/i.test(event.eventAction || ""));
+
+  const breachFound = Boolean(
+    breach && (
+      breach.breaches?.length ||
+      breach.BreachesDetails?.length ||
+      breach.status === "pwned"
+    )
   );
-  const reputation = sourceData["EmailRep Reputation & Public Signals"]?.data;
-  const rdap = sourceData["Domain Registration RDAP"]?.data;
-  const registrationEvent = (rdap?.events || []).find(event =>
-    /registration/i.test(event.eventAction || "")
-  );
+  const publicProfileFound = Boolean(gravatar?.found);
+  const reputationStatus = byName["Email reputation"]?.status || "unavailable";
+  const breachStatus = byName["Breach exposure"]?.status || "unavailable";
 
   const response = {
     success: true,
     module: "email",
     input: email,
     domain,
-    sources,
-    findings: {
-      emailReputation: reputation?.reputation || "unknown",
-      suspicious: reputation?.suspicious ?? null,
-      publicReferences: reputation?.references ?? null,
-      firstObservedOnline: reputation?.details?.first_seen || null,
-      firstObservedOnlineNote: "Primera observación en las fuentes de EmailRep; no equivale a la fecha de creación del buzón.",
-      publicProfiles: reputation?.details?.profiles || [],
-      gravatarProfile: sourceData["Gravatar Public Profile"]?.data || null,
-      breachCheck: sourceData["XposedOrNot Breach Check"]?.data || null,
-      breachAnalytics: sourceData["XposedOrNot Breach Analytics"]?.data || null,
-      domainRegistrationDate: registrationEvent?.eventDate || null,
-      domainRegistrationCountry: rdap?.country || null,
-      mailboxCreationDate: null,
-      mailboxRegistrationCountry: null
+    report: {
+      summary: {
+        reputation: reputation?.reputation || "unknown",
+        suspicious: typeof reputation?.suspicious === "boolean" ? reputation.suspicious : null,
+        exposure: breachFound ? "exposure_records_found" :
+          breachStatus === "ok" ? "no_exposure_record_returned" : "not_verified",
+        publicOptInProfile: publicProfileFound ? "found" : "not_found",
+        domainSecurity: dns ? "checked" : "unavailable"
+      },
+      identity: {
+        status: publicProfileFound ? "public_opt_in_profile_found" : "not_found",
+        displayName: gravatar?.displayName || null,
+        username: gravatar?.preferredUsername || null,
+        profileUrl: gravatar?.profileUrl || null,
+        imageUrl: gravatar?.thumbnailUrl || gravatar?.avatarUrl || null,
+        linkedAccounts: (gravatar?.accounts || []).map(account => ({
+          platform: account.display || account.domain || null,
+          username: account.username || null,
+          url: account.url || null,
+          evidence: "El titular publicó estos enlaces en su perfil público de Gravatar; no prueba que otras cuentas usen este correo."
+        }))
+      },
+      exposure: {
+        status: breachStatus,
+        records: breach,
+        analytics: analytics,
+        note: "Se muestran indicadores de exposición disponibles; nunca contraseñas ni datos sensibles filtrados."
+      },
+      publicSignals: {
+        references: reputation?.references ?? null,
+        firstObserved: reputation?.details?.first_seen || null,
+        firstObservedMeaning: "Primera observación reportada por la fuente; no equivale a la creación del buzón.",
+        reputationSignals: reputation?.details || null
+      },
+      domain: {
+        dns,
+        registrationDate: registration?.eventDate || null,
+        registrationCountry: rdap?.country || null,
+        note: "Los datos del dominio no identifican el país, domicilio ni ubicación del titular del buzón."
+      },
+      limitations: [
+        "No hay una fuente pública universal que revele la fecha de creación de un buzón.",
+        "No se atribuyen perfiles sociales por coincidencias de nombre, alias o usuario.",
+        "Los enlaces de terceros solo se presentan cuando están publicados explícitamente en un perfil público opt-in.",
+        "Un resultado sin registros no demuestra que nunca haya existido una filtración."
+      ]
     },
-    limitations: [
-      "No existe una consulta pública universal que revele la fecha de creación de un buzón.",
-      "El país del registro del dominio no demuestra el país donde se creó la cuenta de correo.",
-      "Los perfiles y referencias solo aparecen si las fuentes consultadas tienen datos públicos asociados."
-    ],
+    diagnostics: sources.map(item => ({
+      source: item.name,
+      status: item.status,
+      checkedAt: item.checkedAt,
+      cached: Boolean(item.cached),
+      message: item.message || null
+    })),
     generatedAt: new Date().toISOString()
   };
 
