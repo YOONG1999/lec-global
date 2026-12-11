@@ -1270,4 +1270,3 @@ app.use((error, req, res, next) => {
 app.listen(PORT, () => {
   console.log(`LEC Global ${VERSION} activo en el puerto ${PORT}`);
 });
- 
