@@ -6,7 +6,7 @@ const { parsePhoneNumberFromString } = require("libphonenumber-js/max");
 const ipaddr = require("ipaddr.js");
 
 const app = express();
-const VERSION = "2.2.0";
+const VERSION = "2.3.0";
 const PORT = Number(process.env.PORT || 3000);
 const TIMEOUT = Math.max(1000, Number(process.env.PROVIDER_TIMEOUT_MS || 9000));
 const RATE_LIMIT = Math.max(1, Number(process.env.RATE_LIMIT_PER_MINUTE || 30));
@@ -609,6 +609,38 @@ async function xposedEmail(email) {
   return result.data;
 }
 
+
+async function emailRep(email) {
+  const result = await fetchJson(
+    `https://emailrep.io/${encodeURIComponent(email)}`
+  );
+  return result.data;
+}
+
+async function gravatarProfile(email) {
+  const hash = crypto.createHash("md5")
+    .update(email.trim().toLowerCase())
+    .digest("hex");
+  const result = await fetchJson(
+    `https://www.gravatar.com/${hash}.json`
+  );
+  const entry = result.data?.entry?.[0];
+  if (!entry) return { found: false };
+  return {
+    found: true,
+    profileUrl: entry.profileUrl || null,
+    displayName: entry.displayName || null,
+    preferredUsername: entry.preferredUsername || null,
+    aboutMe: entry.aboutMe || null,
+    accounts: (entry.accounts || []).map(account => ({
+      domain: account.domain || null,
+      display: account.display || null,
+      url: account.url || null,
+      username: account.username || null
+    }))
+  };
+}
+
 async function certSpotter(domain) {
   const url = new URL("https://api.certspotter.com/v1/issuances");
 
@@ -699,6 +731,9 @@ app.get("/api/integrations/status", (req, res) => {
   const providers = {
     abstractPhone: Boolean(process.env.PHONE_API_KEY),
     abstractEmail: Boolean(process.env.EMAIL_API_KEY),
+    emailRep: true,
+    xposedOrNotAnalytics: true,
+    gravatarPublicProfile: true;
     abstractIp: Boolean(process.env.IP_API_KEY),
     veriphone: Boolean(process.env.VERIPHONE_API_KEY),
     xposedOrNot: true,
@@ -848,26 +883,56 @@ app.post("/api/email", asyncHandler(async (req, res) => {
 
   const sources = await Promise.all([
     process.env.EMAIL_API_KEY
-      ? safeSource(
+      ? cachedSource(
+          `abstract-email:${email}`,
           "Abstract Email Reputation",
           () => abstractLookup("email", email, process.env.EMAIL_API_KEY)
         )
       : Promise.resolve(notConfigured("Abstract Email Reputation")),
     cachedSource(
+      `emailrep:${email}`,
+      "EmailRep Reputation & Public Signals",
+      () => emailRep(email)
+    ),
+    cachedSource(
       `xon:${email}`,
-      "XposedOrNot",
+      "XposedOrNot Breach Check",
       () => xposedEmail(email)
     ),
+    cachedSource(
+      `xon-analytics:${email}`,
+      "XposedOrNot Breach Analytics",
+      async () => {
+        const url = new URL("https://api.xposedornot.com/v1/breach-analytics");
+        url.searchParams.set("email", email);
+        const result = await fetchJson(url.toString());
+        return result.data;
+      }
+    ),
     safeSource(
-      "Email DNS",
+      "Email DNS Security",
       () => dnsRecords(domain)
     ),
     cachedSource(
       `rdap-domain:${domain}`,
-      "Domain RDAP",
+      "Domain Registration RDAP",
       () => rdapLookup("domain", domain)
+    ),
+    cachedSource(
+      `gravatar:${email}`,
+      "Gravatar Public Profile",
+      () => gravatarProfile(email)
     )
   ]);
+
+  const sourceData = Object.fromEntries(
+    sources.map(source => [source.name, source])
+  );
+  const reputation = sourceData["EmailRep Reputation & Public Signals"]?.data;
+  const rdap = sourceData["Domain Registration RDAP"]?.data;
+  const registrationEvent = (rdap?.events || []).find(event =>
+    /registration/i.test(event.eventAction || "")
+  );
 
   const response = {
     success: true,
@@ -875,11 +940,30 @@ app.post("/api/email", asyncHandler(async (req, res) => {
     input: email,
     domain,
     sources,
+    findings: {
+      emailReputation: reputation?.reputation || "unknown",
+      suspicious: reputation?.suspicious ?? null,
+      publicReferences: reputation?.references ?? null,
+      firstObservedOnline: reputation?.details?.first_seen || null,
+      firstObservedOnlineNote: "Primera observación en las fuentes de EmailRep; no equivale a la fecha de creación del buzón.",
+      publicProfiles: reputation?.details?.profiles || [],
+      gravatarProfile: sourceData["Gravatar Public Profile"]?.data || null,
+      breachCheck: sourceData["XposedOrNot Breach Check"]?.data || null,
+      breachAnalytics: sourceData["XposedOrNot Breach Analytics"]?.data || null,
+      domainRegistrationDate: registrationEvent?.eventDate || null,
+      domainRegistrationCountry: rdap?.country || null,
+      mailboxCreationDate: null,
+      mailboxRegistrationCountry: null
+    },
+    limitations: [
+      "No existe una consulta pública universal que revele la fecha de creación de un buzón.",
+      "El país del registro del dominio no demuestra el país donde se creó la cuenta de correo.",
+      "Los perfiles y referencias solo aparecen si las fuentes consultadas tienen datos públicos asociados."
+    ],
     generatedAt: new Date().toISOString()
   };
 
   cacheSet(cacheKey, response);
-
   res.json(response);
 }));
 
