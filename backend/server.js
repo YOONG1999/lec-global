@@ -821,6 +821,87 @@ app.get("/health", (req, res) => {
   });
 });
 
+app.get("/api/osint/status", asyncHandler(async (req, res) => {
+  const configuredUrl = (process.env.OSINT_PUBLIC_URL || "").trim();
+
+  if (!configuredUrl) {
+    return res.json({
+      success: true,
+      configured: false,
+      online: false,
+      service: "osinthunter",
+      interfaceMode: "separate",
+      message: "OsintHunter todavía no está conectado. Configurá OSINT_PUBLIC_URL en el entorno de LEC Global."
+    });
+  }
+
+  let baseUrl;
+
+  try {
+    baseUrl = new URL(configuredUrl);
+  } catch {
+    return res.status(503).json({
+      success: false,
+      configured: true,
+      online: false,
+      service: "osinthunter",
+      message: "OSINT_PUBLIC_URL no contiene una URL válida."
+    });
+  }
+
+  const localHost = ["localhost", "127.0.0.1"].includes(baseUrl.hostname);
+
+  if (baseUrl.protocol !== "https:" && !(localHost && baseUrl.protocol === "http:")) {
+    return res.status(503).json({
+      success: false,
+      configured: true,
+      online: false,
+      service: "osinthunter",
+      message: "OsintHunter debe publicarse mediante HTTPS."
+    });
+  }
+
+  if (baseUrl.username || baseUrl.password || baseUrl.search || baseUrl.hash) {
+    return res.status(503).json({
+      success: false,
+      configured: true,
+      online: false,
+      service: "osinthunter",
+      message: "OSINT_PUBLIC_URL debe ser una URL base sin credenciales ni parámetros."
+    });
+  }
+
+  try {
+    const endpoint = new URL("/api/meta", baseUrl);
+    const result = await fetchJson(endpoint.toString());
+    const modules = Array.isArray(result.data.modules) ? result.data.modules : [];
+    const entityTypes = Array.isArray(result.data.entity_types) ? result.data.entity_types : [];
+
+    return res.json({
+      success: true,
+      configured: true,
+      online: true,
+      service: "osinthunter",
+      interfaceMode: "separate",
+      interfaceUrl: baseUrl.origin,
+      modules: modules.length,
+      entityTypes: entityTypes.length,
+      aiReady: Boolean(result.data.ai_ready),
+      checkedAt: new Date().toISOString()
+    });
+  } catch {
+    return res.status(503).json({
+      success: false,
+      configured: true,
+      online: false,
+      service: "osinthunter",
+      interfaceMode: "separate",
+      message: "No se pudo conectar con OsintHunter.",
+      checkedAt: new Date().toISOString()
+    });
+  }
+}));
+
 app.get("/api/integrations/status", (req, res) => {
   const providers = {
     abstractPhone: Boolean(process.env.PHONE_API_KEY),
